@@ -47,6 +47,7 @@ from app.models.gateway import (
     OpenAIChatCompletionToolCall,
     OpenAIChatCompletionUsage,
 )
+from app.models.retrieval import RetrievalRequestRejected, RetrievalUpstreamUnavailable
 from app.services.gateway_candidate_selector import GatewayCapabilityUnavailable
 from app.services.gateway_structured_output_validator import (
     GatewayStructuredOutputInvalid,
@@ -123,11 +124,19 @@ def _gateway_error(
             code="gateway_configuration_error",
             message="Gateway provider configuration is invalid.",
         )
-    if isinstance(exc, GatewayUpstreamUnavailable):
+    # 检索 adapter 的异常若在 Router 之外泄漏（直接调用 adapter 等），同样按上游不可用处理。
+    if isinstance(exc, (GatewayUpstreamUnavailable, RetrievalUpstreamUnavailable)):
         return 503, GatewayError(
             code="upstream_unavailable",
             message="All upstream targets are temporarily unavailable.",
             retryable=True,
+        )
+    if isinstance(exc, RetrievalRequestRejected):
+        # 4xx 来自上游对 Gateway 凭据/参数的拒绝，不是调用方的错。
+        # 统一报 502，避免把 "appId 无权限" 误报成调用方的 invalid_request。
+        return 502, GatewayError(
+            code="upstream_request_error",
+            message="Upstream rejected the retrieval request.",
         )
     if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError)):
         return 502, GatewayError(
