@@ -8,6 +8,7 @@
 >
 > 在第五章的 Codebase Agent 上补齐四容器交付栈：LiteLLM 网关、Agent HTTP 服务、Prometheus、Grafana。一条 `docker compose up -d --build` 起全栈，Agent 只持网关凭据，厂商密钥只注入 gateway。
 >
+> - **重点 · 部署入口** —— [容器化四服务栈（Docker Compose）](week05-codebase-agent-homework/README.md#compose-stack)：配置步骤、端口表、调用关系图、`up -d --build` 起停命令。
 > - **重点 · 端到端验收** —— 四容器 healthy、四探针 200、真实 run `completed`、网关与 Agent 两侧计数同步增长、看板四面板非零：[验收命令与实际结果](week05-codebase-agent-homework/README.md#验收命令与实际结果)。
 > - **重点 · 可复现交付** —— 调用关系图、依赖版本表、配置步骤、脱敏检查结论、镜像瘦身 1.58 GB → 950 MB：[检查结论](week05-codebase-agent-homework/README.md#构建上下文与本镜像检查脱敏) / [工程优化](week05-codebase-agent-homework/README.md#工程优化镜像瘦身)。
 

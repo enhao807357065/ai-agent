@@ -135,6 +135,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 `eval` 子命令刻意未提供：它属于明确不做的跨任务批量评估入口。
 
+<a id="compose-stack"></a>
+
 ## 容器化四服务栈（Docker Compose）
 
 一条命令起全栈，Agent 通过 LiteLLM 调真实上游，Prometheus 抓指标，Grafana 出图。
