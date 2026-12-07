@@ -187,6 +187,11 @@ class Settings:
         "chat-default": {"rpm": 60, "tpm": 100000},
         "chat-fast": {"rpm": 120, "tpm": 200000},
         "reasoning-pro": {"rpm": 30, "tpm": 100000},
+        # 检索侧按请求计费的不是输出而是输入：一次 embedding 最多 64 段、
+        # 一次 rerank 最多 100 篇文档，单请求 token 量远高于 chat，
+        # 因此为它们单独收紧 rpm，避免一个批量循环就把上游打满。
+        "embedding-default": {"rpm": 30, "tpm": 100000, "max_wait": 5},
+        "rerank-default": {"rpm": 30, "tpm": 120000, "max_wait": 5},
     }))
 
 
