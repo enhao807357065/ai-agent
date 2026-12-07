@@ -2,6 +2,15 @@
 
 从零构建 AI Agent 的实践项目，覆盖 LLM 调用、Agent 循环、流式服务、结构化输出、持久化等核心能力。
 
+## 第六章作业：容器化交付与可观测（Week 06）
+
+> 代码：[`week05-codebase-agent-homework/`](week05-codebase-agent-homework/)，说明：[`README.md`](week05-codebase-agent-homework/README.md)。
+>
+> 在第五章的 Codebase Agent 上补齐四容器交付栈：LiteLLM 网关、Agent HTTP 服务、Prometheus、Grafana。一条 `docker compose up -d --build` 起全栈，Agent 只持网关凭据，厂商密钥只注入 gateway。
+>
+> - **重点 · 端到端验收** —— 四容器 healthy、四探针 200、真实 run `completed`、网关与 Agent 两侧计数同步增长、看板四面板非零：[验收命令与实际结果](week05-codebase-agent-homework/README.md#验收命令与实际结果)。
+> - **重点 · 可复现交付** —— 调用关系图、依赖版本表、配置步骤、脱敏检查结论、镜像瘦身 1.58 GB → 950 MB：[检查结论](week05-codebase-agent-homework/README.md#构建上下文与本镜像检查脱敏) / [工程优化](week05-codebase-agent-homework/README.md#工程优化镜像瘦身)。
+
 ## 第五章作业：Codebase Agent 与对话轨迹图（Week 05）
 
 > 代码：[`week05-codebase-agent-homework/`](week05-codebase-agent-homework/)，说明：[`README.md`](week05-codebase-agent-homework/README.md)。

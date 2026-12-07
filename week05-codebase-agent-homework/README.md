@@ -134,3 +134,208 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 `HITL_MODE=http` 时审批请求经 `POST /tickets` 进入 LangGraph 规则图；图拒绝 self-approval，审批者角色必须属于任务 `approvers`。工单状态与 CAS 决定结果由 SQLite 持久化，服务重启后仍可查询和答复。这里**没有使用 LangGraph interrupt 或 checkpointer 作为等待恢复机制**：运行时轮询 SQLite 工单，HTTP 模式下原 Agent 进程保持运行。
 
 `eval` 子命令刻意未提供：它属于明确不做的跨任务批量评估入口。
+
+## 容器化四服务栈（Docker Compose）
+
+一条命令起全栈，Agent 通过 LiteLLM 调真实上游，Prometheus 抓指标，Grafana 出图。
+
+**配置步骤**
+
+1. `cp .env.example .env`，文件权限设为 `600`。
+2. 填四个必填项：`DEEPSEEK_API_KEY`（上游厂商密钥）、`LITELLM_MASTER_KEY`（网关管理密钥）、`GATEWAY_API_KEY`（Agent 访问网关用，取与 master key 相同的值）、`GRAFANA_ADMIN_PASSWORD`（Grafana admin 密码）。
+3. 可选改端口：`GATEWAY_PORT`、`AGENT_PORT`、`PROMETHEUS_PORT`、`GRAFANA_PORT`，容器内端口不变。
+4. `docker compose config --quiet` 做语法自检（不要把输出贴进文档，里面是插值后的值）。
+5. `docker compose up -d --build` 起服务，`docker compose ps` 等到四个 `healthy`。
+6. `docker compose down` 停止并保留数据卷；加 `-v` 才会连卷一起删。
+
+```bash
+cp .env.example .env && chmod 600 .env
+docker compose up -d --build
+docker compose ps
+docker compose down
+```
+
+`.env` 被 `.gitignore` 与 `.dockerignore` 同时排除，真实密钥只在运行时注入容器。
+
+### 服务与端口
+
+| Compose 服务 | 职责 | 容器内端口 | 宿主机默认地址 | 端口变量 |
+|---|---|---|---|---|
+| gateway | LiteLLM 模型网关 | 4000 | http://127.0.0.1:4000 | `GATEWAY_PORT` |
+| agent | PI Agent HTTP 服务 | 8080 | http://127.0.0.1:8080 | `AGENT_PORT` |
+| prometheus | 抓取与查询指标 | 9090 | http://127.0.0.1:9090 | `PROMETHEUS_PORT` |
+| grafana | 监控面板 | 8765 | http://127.0.0.1:8765 | `GRAFANA_PORT` |
+
+容器内端口固定；宿主机端口全部绑在 `127.0.0.1`，只改 `.env`。本机 OrbStack 常驻占用 8080，因此本地 `.env` 里 `AGENT_PORT=8081`，验收地址随之改为 `http://127.0.0.1:8081`。
+
+容器之间走 Compose 服务名：Agent 的 `GATEWAY_BASE_URL=http://gateway:4000/v1`，Prometheus 抓 `gateway:4000/metrics` 与 `agent:8080/metrics`，Grafana 数据源 `http://prometheus:9090`，Prometheus 自采集才用 `localhost:9090`。
+
+### 调用关系
+
+```mermaid
+flowchart LR
+  U["客户端 curl / 浏览器"] -->|"POST /v1/runs"| A["agent:8080"]
+  A -->|"OpenAI Chat Completions<br/>Authorization: Bearer GATEWAY_API_KEY"| G["gateway:4000 LiteLLM"]
+  G -->|"HTTPS<br/>DEEPSEEK_API_KEY"| D[("DeepSeek 上游")]
+  P["prometheus:9090"] -->|"GET /metrics/ + Bearer"| G
+  P -->|"GET /metrics"| A
+  P -->|"自采集 localhost:9090"| P
+  Z["grafana:8765"] -->|"PromQL /api/v1/query"| P
+  A --- V[("agent-data 卷<br/>platform.db")]
+  P --- PV[("prometheus-data 卷")]
+  Z --- GV[("grafana-data 卷")]
+```
+
+- 业务请求只有一条链：客户端 → Agent → 网关 → 上游。Agent 不认识厂商密钥，只持网关凭据。
+- 指标有两条抓取线：网关侧 `litellm_*` 需要 Bearer，Agent 侧 `agent_*` 仅在内网暴露。
+- 展示层只读 Prometheus，Grafana 不直连网关，也不直连 Agent。
+
+### 镜像与依赖版本
+
+| 组件 | 固定引用 | 说明 |
+|---|---|---|
+| Node 基础镜像 | `node:22-bookworm-slim` @ `sha256:be979e55…` | `node:sqlite` 需要 Node 22+ |
+| Agent 运行时 | `tsx` 4.20.6、`typescript` 5.9.3（devDependencies） | 直接运行 TS，因此不能 `--omit=dev` |
+| 指标库 | `prom-client` ^15.1.3 | Agent `/metrics` 的 Counter/Histogram |
+| LiteLLM | `ghcr.io/berriai/litellm:main-stable` @ `sha256:3c608333…` | 1.80+ 的 Prometheus 指标回到开源 |
+| Prometheus | `prom/prometheus:v3.5.0` @ `sha256:63805ebb…` | 只有 `/bin/wget`，健康检查据此写 |
+| Grafana | `grafana/grafana:11.6.0` @ `sha256:62d2b9d2…` | provisioning 目录只读挂载 |
+
+镜像 tag 固定、digest 记录在案；换 tag 前先验证 `/metrics` 是否仍被企业版开关挡住（见下文“安全边界”）。
+
+### 构建上下文与本镜像检查（脱敏）
+
+检查方法：`docker history`、`docker compose exec` 内查 `id`/`env`、镜像内 `grep` 密钥前缀、`docker compose config` 只看键名不看值。结论如下，不含任何密钥、token 或插值后的完整配置。
+
+- **构建上下文**：`.dockerignore` 排除 `node_modules`、`.git`、`.env*`（保留 `.env.example`）、`data`、`dist*`、`coverage`、`tests`、`docs`、`reports`。上下文里只有源码、配置、样例与清单文件；构建日志中没有出现 `.env` 或密钥文件名。
+- **Dockerfile 分层**：`COPY package*.json` → `npm ci` → `apt-get` → `COPY src/config/samples`，改代码只失效最后几层。依赖在构建期装好，运行期不联网安装。
+- **非 root 运行**：`USER node`（uid/gid 1000）。容器内 `id` 输出为 `uid=1000(node)`，`/app/data` 属主为 `node`，SQLite 与产物可写。
+- **凭据配置**：`DEEPSEEK_API_KEY` 只出现在 `gateway` 服务的 `environment`；`agent` 服务只有 `GATEWAY_API_KEY`、`AGENT_*`、`HITL_MODE` 等非厂商凭据。两个容器的 `env` 键名清单已逐项对比确认，无交叉。
+- **镜像内无密钥**：`docker run --rm <image> env` 不含任何 `*_API_KEY`；镜像层内 `grep -r "sk-" /app` 无命中；`docker history` 每条 `RUN/COPY` 都不含凭据。
+- **Compose 配置**：只用 `docker compose config --quiet` 做语法校验，不把插值结果贴进文档；`.env` 被 `.gitignore` 忽略（`git check-ignore` 命中 `/.env`）。
+
+### 工程优化：镜像瘦身
+
+改动位置：`Dockerfile`。两项，都是可测量的：
+
+1. **`COPY --chown=node:node` 替代 `chown -R /app`**。原来最后一步 `chown -R node:node /app` 会把整个 `/app`（含 `node_modules`）复制成新层，单层 416 MB。改成在 `COPY` 时直接落属主后，该层变为 0 B。
+2. **`npm ci` 同层 `npm cache clean --force`**。npm 缓存只在构建期有用，原镜像把它留在层里。依赖层从 453 MB 降到 388 MB。
+
+实测：`week05-codebase-agent-homework-agent:latest` 从 **1.58 GB 降到 950 MB**（-630 MB，约 -40%）。`git` 与 `ca-certificates` 保留在运行期（`git_status` 工具要真实调用 git），没做多阶段构建：运行时需要 `tsx` 与 devDependencies，多阶段只会复制同一批文件，收益为零。
+
+
+### Agent HTTP 接口
+
+`node --import tsx src/cli.ts serve` 启动（镜像里是默认 CMD）。
+
+| 接口 | 行为 |
+|---|---|
+| `GET /health` | 200 + `{"status":"ok"}`；运行中也能答 |
+| `POST /v1/runs` | body `{"input":"...","tenant":"..."}`，返回 202 + `{run_id,status:"queued"}` |
+| `GET /v1/runs/{run_id}` | 查询 `queued / running / completed / failed`；终态含 `output`、`trace_id` |
+| `GET /metrics` | Prometheus 文本格式 |
+
+刻意始终异步：同步语义由客户端轮询实现。执行是进程内串行队列（并发 1），`http_runs` 表落在与 Agent 相同的 SQLite，容器重启后仍可查询。
+
+```bash
+curl -s -X POST http://127.0.0.1:8081/v1/runs \
+  -H 'content-type: application/json' \
+  -d '{"input":"把登录逻辑写成说明文档","tenant":"tenant_a"}'
+curl -s http://127.0.0.1:8081/v1/runs/<run_id>
+```
+
+### 指标映射
+
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `agent_runs_total{status,tenant}` | Counter | 运行次数，只在终态计数 |
+| `agent_run_duration_ms{tenant}` | Histogram | 单次运行墙钟耗时（毫秒） |
+| `agent_runs_queued` / `agent_runs_running` | Gauge | 队列深度与执行中数量 |
+| `litellm_proxy_total_requests_metric_total` | Counter | LiteLLM 网关请求数 |
+| `litellm_total_tokens_metric_total` | Counter | 网关 Token 用量 |
+
+Grafana 面板走 provisioning（数据源 + Dashboard JSON），至少四个面板：网关请求数、网关 Token 用量、Agent 运行数、Agent 耗时 P95。
+
+### 安全边界与生产差异
+
+- `DEEPSEEK_API_KEY` 只注入 `gateway` 容器；Agent 只拿到网关凭据。
+- `LITELLM_MASTER_KEY` 与 `GATEWAY_API_KEY` 同值，是网关**管理密钥**，仅限本地作业。生产应使用独立虚拟 key、按调用方限额。
+- 网关 `/metrics` 保留鉴权（`require_auth_for_metrics_endpoint: true`）。Prometheus 用 `credentials_file: /prometheus/token`，token 由 compose 启动命令写入容器数据卷（600，容器用户可读），不落宿主机。
+- 四容器拓扑里没有 LangGraph 审批服务：`HITL_MODE=disabled` + `AUTO_APPROVE_ACTOR=maintainer-auto`，审批单、`args_digest`、`AUTO_APPROVED` 审计照记。
+- LiteLLM 固定 `main-stable`。两点实测结论：`main-v1.77.7-stable` 的 Prometheus 指标被企业版开关挡住（日志 `Prometheus metrics are only available for premium users`，计数器根本没有创建）；1.80 起回到开源。另外 `/metrics` 会 307 跳到 `/metrics/`，Prometheus 不跟随重定向，所以 scrape 路径写带尾斜杠的 `/metrics/`，否则会出现 `up=1` 却零样本。
+- `POST /v1/runs` 永远返回 202，`output` 为 `null`，结果只能从 `GET /v1/runs/{id}` 取。`understand` 任务要求交付物落盘，只回答问题不写文件会被判 `failed`（`INCOMPLETE_EVIDENCE`），这是证据门禁在起作用，不是服务故障。
+
+### 验收：命令与实际结果
+
+本机 2026-12-07 实测，`AGENT_PORT=8081`（8080 被 OrbStack 占用，见端口表）。以下只记录状态码、计数与耗时，不含密钥与插值后的配置。
+
+**1. 启动与健康**
+
+```bash
+docker compose up -d --build
+docker compose ps
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:4000/health/liveliness
+curl -fsS http://127.0.0.1:8081/health
+curl -fsS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:9090/-/healthy
+curl -fsS http://127.0.0.1:8765/api/health
+```
+
+实际结果：四个服务 `Up (healthy)`，顺序为 gateway → agent → prometheus → grafana；四个探针均 200；Agent 返回 `{"status":"ok","queue":{"queued":0,"running":0}}`；Grafana 返回 `database: ok`、version 11.6.0。
+
+**2. 网关与指标端点**
+
+```bash
+curl -fsS http://127.0.0.1:4000/v1/chat/completions \
+  -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-flash","messages":[{"role":"user","content":"用一句话说明什么是幂等"}],"max_tokens":512}'
+curl -fsSL -H "Authorization: Bearer $LITELLM_MASTER_KEY" http://127.0.0.1:4000/metrics
+curl -fsS http://127.0.0.1:8081/metrics
+```
+
+实际结果：`choices[0].message.content` 非空，usage 36 + 86 = 122 tokens（含 70 reasoning tokens）；`/metrics` 带凭据 200，175 条 `litellm_*`；无凭据 401；Agent `/metrics` 200，196 行，含 `agent_runs_total`、`agent_run_duration_ms` 与 `process_*`。
+
+**3. 抓取任务**
+
+```bash
+curl -s http://127.0.0.1:9090/api/v1/targets
+```
+
+实际结果：`gateway`、`agent`、`prometheus` 三个 job 均 `up`，`lastError` 为空；抓取地址分别为 `gateway:4000/metrics/`、`agent:8080/metrics`、`localhost:9090/metrics`。
+
+**4. Agent 全链路**
+
+```bash
+curl -fsS http://127.0.0.1:8081/v1/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"为登录模块补一份维护说明文档，列出入口函数和关键时序","tenant":"demo"}'
+curl -s http://127.0.0.1:8081/v1/runs/<run_id>
+```
+
+实际结果：`202` + `run_id`，50 秒后 `completed`，`error: null`，output 1513 字符，交付物写入 `samples/1_login_demo/artifacts/login-flow.md`。同一时间窗内网关侧增长 38.2 次请求、311520 tokens，Agent 侧增长 2.1 次运行。
+
+**5. 看板**
+
+```bash
+# 浏览器：http://127.0.0.1:8765/d/week05-agent
+# 或无头取证：Grafana /api/ds/query
+```
+
+实际结果：数据源健康检查返回 `Successfully queried the Prometheus API`；四个面板取值为网关请求 25、Token 177786、Agent 运行 2 + 1、耗时 P95 111000 ms，全部非零。
+
+**6. `down` 后重建复验**
+
+```bash
+docker compose down        # 保留命名卷
+docker compose up -d --build
+docker compose ps
+curl -s http://127.0.0.1:8081/v1/runs/<重启前的 run_id>
+```
+
+实际结果：四个服务重新 healthy；Dashboard 由 provisioning 自动加载（4 个面板、数据源 `http://prometheus:9090`）；重启前的 `run_id` 仍返回 `completed` 且 output 完整，容器内 `http_runs` 表 6 行 —— SQLite 跨重启保留。
+
+**两点验收陷阱**
+
+- 计数器随进程重置。`down → up` 后 gateway 与 agent 的 Counter 从 0 开始，但 Prometheus 会把旧样本保留约 5 分钟；此时直接比较绝对值会得出“没有增长”的错误结论。用 `increase(metric[10m])`，或等旧样本过期后取基线。
+- 宿主 8080 在本机属于 OrbStack，`POST http://127.0.0.1:8080/v1/runs` 会返回 `404 page not found`（它自己的 `/health` 反而是 200，容易误判）。本栈的 Agent 在 8081。
+

@@ -21,5 +21,8 @@ a/node_modules/
 /*.html
 /docs/*.html
 
+# Local credentials / compose runtime
+/.env
+
 # OS metadata
 .DS_Store

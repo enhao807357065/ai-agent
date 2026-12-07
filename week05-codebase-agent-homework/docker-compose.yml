@@ -1,0 +1,113 @@
+services:
+  gateway:
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/app/config.yaml", "--host", "0.0.0.0", "--port", "4000"]
+    environment:
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:?DEEPSEEK_API_KEY missing, copy .env.example to .env}"
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY missing}"
+    volumes:
+      - ./litellm/config.yaml:/app/config.yaml:ro
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-4000}:4000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 40s
+    restart: unless-stopped
+
+  agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      # 容器内只认服务名；Gateway 凭据与 master key 同值，由 .env 注入。
+      GATEWAY_BASE_URL: http://gateway:4000/v1
+      GATEWAY_API_KEY: "${GATEWAY_API_KEY:?GATEWAY_API_KEY missing}"
+      GATEWAY_MODEL_ID: deepseek-flash
+      PLATFORM_CONFIG: config/platform.docker.yaml
+      AGENT_HOST: 0.0.0.0
+      AGENT_PORT: "8080"
+      AGENT_TASK: understand
+      AUTO_APPROVE_ACTOR: maintainer-auto
+      HITL_MODE: disabled
+    volumes:
+      - agent-data:/app/data
+      # 交付物要能在宿主机直接看，所以工作区用 bind mount，不用命名卷。
+      - ./samples:/app/samples
+    ports:
+      - "127.0.0.1:${AGENT_PORT:-8080}:8080"
+    depends_on:
+      gateway:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    # 镜像默认以 nobody 运行，/etc/prometheus 不可写；/prometheus 数据卷属主是 nobody，
+    # 因此把 bearer token 写进数据卷再启动 Prometheus。文件只存在容器内。
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        printf '%s' "$$LITELLM_MASTER_KEY" > /prometheus/token
+        chmod 600 /prometheus/token
+        exec /bin/prometheus \
+          --config.file=/etc/prometheus/prometheus.yml \
+          --storage.tsdb.path=/prometheus \
+          --web.listen-address=0.0.0.0:9090 \
+          --web.enable-lifecycle
+    environment:
+      LITELLM_MASTER_KEY: "${LITELLM_MASTER_KEY:?LITELLM_MASTER_KEY missing}"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    depends_on:
+      agent:
+        condition: service_healthy
+    healthcheck:
+      # prom/prometheus 镜像没有 curl，只有 wget。
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/healthy"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:11.6.0
+    environment:
+      GF_SERVER_HTTP_ADDR: 0.0.0.0
+      GF_SERVER_HTTP_PORT: "8765"
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD missing}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-8765}:8765"
+    depends_on:
+      prometheus:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/api/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+
+volumes:
+  agent-data:
+  prometheus-data:
+  grafana-data:

@@ -1,0 +1,17 @@
+model_list:
+  # 逻辑模型名 deepseek-flash：Agent 与验收脚本都只认这个名字，
+  # 上游换模型/换厂商时只改 litellm_params。
+  - model_name: deepseek-flash
+    litellm_params:
+      model: deepseek/deepseek-v4-flash
+      api_base: https://api.deepseek.com
+      api_key: os.environ/DEEPSEEK_API_KEY
+
+litellm_settings:
+  callbacks: [prometheus]
+  # 本地作业显式要求 /metrics 带网关凭据；Prometheus 通过 bearer_token_file 提供同一个 master key。
+  require_auth_for_metrics_endpoint: true
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
+import { dirname } from "node:path";
 import { Command } from "commander";
 import { buildPlatform, executionContext, type Platform } from "./platform.js";
+import { loadConfig } from "./config.js";
+import { startAgentServer } from "./http/server.js";
 import { renderContract } from "./contract.js";
 import type { InvocationResult } from "./runtime.js";
 import { runManagedAgent } from "./pi/agent-runner.js";
@@ -314,6 +317,37 @@ program
     } finally {
       await platform.close();
     }
+  });
+
+program
+  .command("serve")
+  .description("以 HTTP 服务运行 Agent：POST /v1/runs 入队执行，GET /v1/runs/{id} 查终态，GET /metrics 出指标")
+  .option("--host <host>", "监听地址（容器内用 0.0.0.0）", process.env.AGENT_HOST ?? "0.0.0.0")
+  .option("--port <port>", "监听端口", process.env.AGENT_PORT ?? "8080")
+  .option("--task <id>", "固定任务类型：HTTP 请求的 input 作为该类任务的目标；不给则按 input 关键词路由", process.env.AGENT_TASK)
+  .option("--auto-approve <actor>", "自动审批身份（写操作当场签字，审批单与审计照记）", process.env.AUTO_APPROVE_ACTOR ?? "service-auto")
+  .action(async (options) => {
+    const { config, provider } = program.opts();
+    if (provider !== "gateway") {
+      throw new Error(`PROVIDER_UNSUPPORTED: serve 只走 gateway，收到 ${String(provider)}`);
+    }
+    const port = Number(options.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`PORT_INVALID: 端口不合法：${String(options.port)}`);
+    // 运行台账与 Agent 治理数据落同一个目录，命名卷一挂两用。
+    const dataDir = dirname(loadConfig(config, undefined, "gateway").runtime.database);
+    const server = await startAgentServer({
+      host: options.host,
+      port,
+      configPath: config,
+      task: options.task,
+      autoApproveActor: options.autoApprove,
+      dataDir,
+    });
+    process.stdout.write(`Agent HTTP 服务已启动：${server.url}\n`);
+    process.stdout.write(`  GET  /health          健康检查\n  POST /v1/runs         异步提交（202 + run_id）\n  GET  /v1/runs/{id}    查询终态\n  GET  /metrics         Prometheus 指标\n`);
+    await waitForSignal();
+    process.stdout.write("正在停止 Agent HTTP 服务…\n");
+    await server.close();
   });
 
 program

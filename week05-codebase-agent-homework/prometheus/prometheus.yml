@@ -1,0 +1,26 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: gateway
+    # LiteLLM 的 /metrics 会 307 跳到 /metrics/，而 Prometheus 不跟随重定向，
+    # 直接抓带尾斜杠的地址才能拿到样本。
+    metrics_path: /metrics/
+    # 网关 /metrics 要求网关凭据；token 由 compose 启动命令写入数据卷，权限 600、属主为容器用户。
+    authorization:
+      type: Bearer
+      credentials_file: /prometheus/token
+    static_configs:
+      - targets: ["gateway:4000"]
+
+  - job_name: agent
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["agent:8080"]
+
+  # 容器里的 localhost 指自己：这一条就是 Prometheus 自采集。
+  - job_name: prometheus
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["localhost:9090"]
