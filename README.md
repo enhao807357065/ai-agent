@@ -209,44 +209,6 @@ gateway.error
 
 ---
 
-#### 检索端点（Embedding / Rerank）
-
-检索侧同样是逻辑模型名入口，物理模型、凭据、超时、重试、限流、健康检查全部留在 Gateway 内：
-
-```text
-POST /v1/embeddings   逻辑名 embedding-default → 物理 text-embedding-v4
-POST /v1/rerank       逻辑名 rerank-default    → 物理 qwen3-rerank
-```
-
-```bash
-curl -sS http://localhost:8000/v1/embeddings -H 'Content-Type: application/json' -d '{
-  "model": "embedding-default",
-  "input": ["风急天高猿啸哀", "渚清沙白鸟飞回"],
-  "dimension": 1024
-}'
-
-curl -sS http://localhost:8000/v1/rerank -H 'Content-Type: application/json' -d '{
-  "model": "rerank-default",
-  "query": "什么是文本排序模型",
-  "documents": ["文本排序模型广泛用于搜索引擎", "量子计算是计算科学的前沿", "预训练语言模型带来新进展"],
-  "top_n": 2
-}'
-```
-
-返回沿用各自生态的习惯形状：`/v1/embeddings` 是 OpenAI 的 `object/data[]/model/usage`，`/v1/rerank` 是 Cohere 风格的 `results[index, relevance_score]`——`index` 指回请求里 `documents` 的下标。
-
-三个约束值得记住：
-
-- **`dimension` 是索引契约**。不传时用 target 声明的默认维度；显式传入但与 target 声明不一致时直接返回 400，不会静默返回另一个维度的向量。索引版本必须由响应回显的 `model + dimensions` 构成。
-- **上游 4xx 报 502**。凭据无权限、模型名不存在都属于 Gateway 配置问题，对外统一是 `upstream_request_error`，不会被误报成调用方的 `invalid_request`。
-- **两个前缀不同源**。embedding 在 `/openai-compatible/v1/` 下，rerank 在 `/v1/` 下，无法由单一 `TALAI_BASE_URL` 推导，因此 rerank 单独配 `TALAI_RERANK_URL`。
-
-单请求上限：embedding 64 段文本，rerank 100 篇文档；超限返回 422 而不是让上游含糊报错。
-
-> 检索目标的 `input_cost_per_million` / `output_cost_per_million` 目前是占位 `0`，只参与候选排序，不构成任何计费依据，真实单价待平台侧确认后回填。
-
----
-
 ### Gateway 路由与故障转移
 
 Gateway 的路由依据是**能力匹配、业务优先级、成本和健康状态**，不是模型名称、参数量或“看起来最强”。
