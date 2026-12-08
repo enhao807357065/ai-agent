@@ -17,8 +17,6 @@ class ModelCapability(StrEnum):
     JSON_OBJECT = "json_object"
     JSON_SCHEMA = "json_schema"
     REASONING = "reasoning"
-    EMBEDDING = "embedding"
-    RERANK = "rerank"
 
 
 class TargetProfile(BaseModel):
@@ -33,9 +31,6 @@ class TargetProfile(BaseModel):
     output_cost_per_million: Decimal = Field(default=Decimal("0"), ge=0)
     max_context_tokens: int | None = Field(default=None, gt=0)
     max_output_tokens: int | None = Field(default=None, gt=0)
-    # 仅 embedding 目标使用：固定输出维度。检索侧必须拿它与本地索引维度比对，
-    # 不一致即判定索引 stale，避免"模型换了、维度变了、检索静默错配"。
-    dimension: int | None = Field(default=None, gt=0)
     enabled: bool = True
     enable_thinking: bool | None = None
     thinking_budget_tokens: int | None = Field(default=None, gt=0)

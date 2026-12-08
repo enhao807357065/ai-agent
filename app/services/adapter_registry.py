@@ -11,9 +11,6 @@ ADAPTER_CAPABILITIES: dict[str, frozenset[ModelCapability]] = {
         ModelCapability.STREAMING,
         ModelCapability.TOOL_CALLING,
         ModelCapability.JSON_OBJECT,
-        # 检索能力由 talai_retrieval_adapter 实现，与 chat 适配器分开，但同属 talai provider。
-        ModelCapability.EMBEDDING,
-        ModelCapability.RERANK,
     }),
     "deepseek": frozenset({
         ModelCapability.CHAT,

@@ -22,7 +22,6 @@ from fastapi.staticfiles import StaticFiles
 from app.core.config import settings
 from app.core.logging_config import setup_logging
 from app.api.gateway import router as gateway_router
-from app.api.retrieval import router as retrieval_router
 from app.api.routes import router
 from app.services.run_store import run_store
 
@@ -42,13 +41,7 @@ def create_app() -> FastAPI:
     @app.exception_handler(RequestValidationError)
     async def gateway_validation_error_handler(request: Request, exc: RequestValidationError):
         """Gateway 校验失败：对客户端保持稳定错误，对服务端记录脱敏字段形状。"""
-        if request.url.path in {
-            "/v1/chat/completions",
-            "/v1/responses",
-            "/v1/messages",
-            "/v1/embeddings",
-            "/v1/rerank",
-        }:
+        if request.url.path in {"/v1/chat/completions", "/v1/responses", "/v1/messages"}:
             def summarize_validation_error(error: dict[str, Any]) -> dict[str, Any]:
                 value = error.get("input")
                 return {
@@ -142,8 +135,6 @@ def create_app() -> FastAPI:
     app.include_router(router)
     # OpenAI Chat / Responses / Anthropic Messages 兼容网关
     app.include_router(gateway_router)
-    # 检索侧：OpenAI Embeddings 兼容 + Cohere 风格 rerank
-    app.include_router(retrieval_router)
 
     # 静态文件（前端页面）
     import os

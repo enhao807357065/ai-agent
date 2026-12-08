@@ -28,9 +28,6 @@ class Settings:
     # TAL AI 网关配置（LLM_PROVIDER=talai 时使用）
     TALAI_API_KEY: str = os.getenv("TALAI_API_KEY", "")
     TALAI_BASE_URL: str = os.getenv("TALAI_BASE_URL", "http://ai-service.tal.com/openai-compatible/v1")
-    # rerank 在 /v1/rerank，与 embedding 的 /openai-compatible/v1 不同前缀。
-    # 留空时 adapter 会按 TALAI_BASE_URL 的 scheme+host 推导，仅供本地快速验证。
-    TALAI_RERANK_URL: str = os.getenv("TALAI_RERANK_URL", "")
     LLM_MODEL: str = os.getenv("LLM_MODEL", "deepseek-v4-pro")
 
     # DeepSeek 原厂配置（LLM_PROVIDER=deepseek 时使用，走 Anthropic API 格式）
@@ -69,20 +66,6 @@ class Settings:
             "priority": 15, "input_cost_per_million": "1.0", "output_cost_per_million": "4.0",
             "max_output_tokens": 8192, "reasoning_effort": "medium",
         },
-        # 检索侧目标：与 chat 共用同一套 registry/路由/健康/限流，但能力标签不同，
-        # 因此 chat 请求永远选不到它们，embedding/rerank 请求也选不到 chat 目标。
-        # 成本字段为占位 0，真实计费口径待平台侧确认后回填。
-        "talai/text-embedding-v4": {
-            "id": "talai/text-embedding-v4", "provider": "talai", "model": "text-embedding-v4",
-            "capabilities": ["embedding"], "priority": 10,
-            "input_cost_per_million": "0", "output_cost_per_million": "0",
-            "dimension": 1024,
-        },
-        "talai/qwen3-rerank": {
-            "id": "talai/qwen3-rerank", "provider": "talai", "model": "qwen3-rerank",
-            "capabilities": ["rerank"], "priority": 10,
-            "input_cost_per_million": "0", "output_cost_per_million": "0",
-        },
     }))
     GATEWAY_ROUTING_POLICIES: str = os.getenv("GATEWAY_ROUTING_POLICIES", json.dumps({
         "chat-default": {
@@ -94,14 +77,6 @@ class Settings:
         "reasoning-pro": {
             "target_ids": ["deepseek/deepseek-v4-flash", "deepseek_responses/deepseek-v4-flash"],
             "required_capabilities": ["reasoning"],
-        },
-        "embedding-default": {
-            "target_ids": ["talai/text-embedding-v4"],
-            "required_capabilities": ["embedding"],
-        },
-        "rerank-default": {
-            "target_ids": ["talai/qwen3-rerank"],
-            "required_capabilities": ["rerank"],
         },
     }))
     GATEWAY_CIRCUIT_FAILURE_THRESHOLD: int = int(os.getenv("GATEWAY_CIRCUIT_FAILURE_THRESHOLD", "3"))

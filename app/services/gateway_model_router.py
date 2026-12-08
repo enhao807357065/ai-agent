@@ -10,9 +10,9 @@ from typing import Any, Literal, Protocol, cast
 
 import structlog
 
-from app.adapters import create_model_for_target, create_retrieval_client
+from app.adapters import create_model_for_target
 from app.core.config import settings
-from app.models.capabilities import CandidateTarget, GatewayRequirements, ModelCapability, TargetProfile
+from app.models.capabilities import CandidateTarget, TargetProfile
 from app.models.gateway import (
     GatewayCompletedEvent,
     GatewayModelCall,
@@ -24,12 +24,6 @@ from app.models.gateway import (
     GatewayToolCallEvent,
     GatewayUsage,
     ProviderTarget,
-)
-from app.models.retrieval import (
-    EmbeddingBatch,
-    RerankOutcome,
-    RetrievalRequestRejected,
-    RetrievalUpstreamUnavailable,
 )
 from app.models.streaming import StreamDone, StreamingModel, TextChunk, ToolCallChunk
 from app.services.gateway_candidate_selector import (
@@ -52,8 +46,6 @@ RETRIABLE_EXCEPTIONS: tuple[type[BaseException], ...] = (
     ConnectionError,
     TimeoutError,
     asyncio.TimeoutError,
-    # 检索 adapter 把 5xx/429/网络故障归一成这个异常；与 chat 走同一套重试与 fallback。
-    RetrievalUpstreamUnavailable,
 )
 
 # 一个候选 target 先在自身内消化短暂故障，耗尽后才允许 fallback。
@@ -199,27 +191,12 @@ class GatewayModelRouter:
         )
 
     def _candidates(self, logical_model: str | None, call: GatewayModelCall, *, stream: bool) -> tuple[str, list[CandidateTarget]]:
-        return self._candidates_for(
-            logical_model,
-            call,
-            requirements_from_call(call, stream=stream),
-            stream=stream,
-        )
-
-    def _candidates_for(
-        self,
-        logical_model: str | None,
-        call: GatewayModelCall,
-        requirements: GatewayRequirements,
-        *,
-        stream: bool,
-    ) -> tuple[str, list[CandidateTarget]]:
-        """候选选择与执行解耦：chat 与检索共用同一套策略/健康/排序，只是能力集不同。"""
         try:
             name, policy = self._selector.resolve_policy(logical_model)
         except GatewayCapabilityUnavailable as exc:
             raise GatewayRoutingError(str(exc)) from exc
 
+        requirements = requirements_from_call(call, stream=stream)
         candidates, rejected_targets = self._selector.select_with_diagnostics(
             logical_model,
             call,
@@ -359,195 +336,6 @@ class GatewayModelRouter:
             "gateway.request_failed",
             logical_model=name,
             stream=False,
-            total_attempts=total_attempts,
-            total_latency_ms=round((time.perf_counter() - request_started) * 1000),
-            error_type="GatewayUpstreamUnavailable",
-            errors=errors,
-        )
-        raise GatewayUpstreamUnavailable(f"All eligible targets for '{name}' failed: {'; '.join(errors)}")
-
-    def _create_retrieval_client(self, candidate: CandidateTarget):
-        try:
-            return create_retrieval_client(candidate.profile)
-        except (ValueError, KeyError) as exc:
-            logger.error("gateway.configuration_error", target_id=candidate.profile.id, error_type=type(exc).__name__)
-            raise GatewayConfigurationError("Gateway retrieval configuration is invalid") from exc
-
-    async def embed(
-        self,
-        logical_model: str | None,
-        texts: list[str],
-        dimension: int | None = None,
-    ) -> EmbeddingBatch:
-        """批量向量化。与 chat 共用路由/健康/限流/重试，但维度约束更严格。
-
-        维度是索引契约的一部分：请求维度与 target 声明不一致时直接拒绝，
-        而不是让上游静默返回另一个维度的向量。
-        """
-        request_started = time.perf_counter()
-        probe = GatewayModelCall(messages=[{"role": "user", "content": "\n".join(texts)}], max_tokens=1)
-        requirements = GatewayRequirements(capabilities={ModelCapability.EMBEDDING})
-        name, candidates = self._candidates_for(logical_model, probe, requirements, stream=False)
-        await self._limiter.acquire_request(name)
-        errors: list[str] = []
-        total_attempts = 0
-
-        for candidate_index, candidate in enumerate(candidates, start=1):
-            client = self._create_retrieval_client(candidate)
-            declared = client.dimension
-            if dimension is not None and declared is not None and dimension != declared:
-                raise GatewayRoutingError(
-                    f"Requested dimension {dimension} does not match target "
-                    f"'{candidate.profile.id}' ({declared} dimensions)"
-                )
-            for target_attempt in range(1, MAX_ATTEMPTS_PER_TARGET + 1):
-                total_attempts += 1
-                attempt_started = time.perf_counter()
-                try:
-                    batch = await client.embed(texts, dimension)
-                    if declared is not None and batch.dimensions != declared:
-                        raise RetrievalUpstreamUnavailable(
-                            f"target '{candidate.profile.id}' returned {batch.dimensions} dimensions, "
-                            f"declared {declared}"
-                        )
-                    self._health.record_success(
-                        candidate.profile.id, (time.perf_counter() - attempt_started) * 1000
-                    )
-                    self._limiter.report_tokens(name, batch.input_tokens)
-                    logger.info(
-                        "gateway.embedding_completed",
-                        logical_model=name,
-                        target_id=candidate.profile.id,
-                        provider=candidate.profile.provider,
-                        upstream_model=batch.model,
-                        dimensions=batch.dimensions,
-                        input_count=len(texts),
-                        input_tokens=batch.input_tokens,
-                        candidate_index=candidate_index,
-                        target_attempt=target_attempt,
-                        total_attempts=total_attempts,
-                        total_latency_ms=round((time.perf_counter() - request_started) * 1000),
-                    )
-                    return batch
-                except RetrievalRequestRejected:
-                    # 上游明确拒绝（4xx）：不重试、不 fallback，交给 API 层归一化。
-                    raise
-                except RETRIABLE_EXCEPTIONS as exc:
-                    self._health.record_retriable_failure(candidate.profile.id)
-                    errors.append(f"{candidate.profile.id}#{target_attempt}: {type(exc).__name__}")
-                    if target_attempt == MAX_ATTEMPTS_PER_TARGET:
-                        logger.warning(
-                            "gateway.fallback",
-                            logical_model=name,
-                            target_id=candidate.profile.id,
-                            candidate_index=candidate_index,
-                            target_attempt=target_attempt,
-                            total_attempts=total_attempts,
-                            error_type=type(exc).__name__,
-                            error=str(exc),
-                        )
-                        break
-                    delay = self._retry_delay(target_attempt - 1)
-                    logger.warning(
-                        "gateway.retry_scheduled",
-                        logical_model=name,
-                        target_id=candidate.profile.id,
-                        capability="embedding",
-                        target_attempt=target_attempt,
-                        retry_delay_ms=round(delay * 1000),
-                        error_type=type(exc).__name__,
-                    )
-                    await asyncio.sleep(delay)
-
-        logger.error(
-            "gateway.retrieval_failed",
-            logical_model=name,
-            capability="embedding",
-            total_attempts=total_attempts,
-            total_latency_ms=round((time.perf_counter() - request_started) * 1000),
-            error_type="GatewayUpstreamUnavailable",
-            errors=errors,
-        )
-        raise GatewayUpstreamUnavailable(f"All eligible targets for '{name}' failed: {'; '.join(errors)}")
-
-    async def rerank(
-        self,
-        logical_model: str | None,
-        query: str,
-        documents: list[str],
-        top_n: int | None = None,
-    ) -> RerankOutcome:
-        """重排序候选文档。返回的 index 指回调用方传入的 documents 下标。"""
-        request_started = time.perf_counter()
-        probe = GatewayModelCall(
-            messages=[{"role": "user", "content": f"{query}\n" + "\n".join(documents)}],
-            max_tokens=1,
-        )
-        requirements = GatewayRequirements(capabilities={ModelCapability.RERANK})
-        name, candidates = self._candidates_for(logical_model, probe, requirements, stream=False)
-        await self._limiter.acquire_request(name)
-        errors: list[str] = []
-        total_attempts = 0
-
-        for candidate_index, candidate in enumerate(candidates, start=1):
-            client = self._create_retrieval_client(candidate)
-            for target_attempt in range(1, MAX_ATTEMPTS_PER_TARGET + 1):
-                total_attempts += 1
-                attempt_started = time.perf_counter()
-                try:
-                    outcome = await client.rerank(query, documents, top_n)
-                    self._health.record_success(
-                        candidate.profile.id, (time.perf_counter() - attempt_started) * 1000
-                    )
-                    self._limiter.report_tokens(name, outcome.total_tokens)
-                    logger.info(
-                        "gateway.rerank_completed",
-                        logical_model=name,
-                        target_id=candidate.profile.id,
-                        provider=candidate.profile.provider,
-                        upstream_model=outcome.model,
-                        document_count=len(documents),
-                        returned_count=len(outcome.results),
-                        total_tokens=outcome.total_tokens,
-                        candidate_index=candidate_index,
-                        target_attempt=target_attempt,
-                        total_attempts=total_attempts,
-                        total_latency_ms=round((time.perf_counter() - request_started) * 1000),
-                    )
-                    return outcome
-                except RetrievalRequestRejected:
-                    raise
-                except RETRIABLE_EXCEPTIONS as exc:
-                    self._health.record_retriable_failure(candidate.profile.id)
-                    errors.append(f"{candidate.profile.id}#{target_attempt}: {type(exc).__name__}")
-                    if target_attempt == MAX_ATTEMPTS_PER_TARGET:
-                        logger.warning(
-                            "gateway.fallback",
-                            logical_model=name,
-                            target_id=candidate.profile.id,
-                            candidate_index=candidate_index,
-                            target_attempt=target_attempt,
-                            total_attempts=total_attempts,
-                            error_type=type(exc).__name__,
-                            error=str(exc),
-                        )
-                        break
-                    delay = self._retry_delay(target_attempt - 1)
-                    logger.warning(
-                        "gateway.retry_scheduled",
-                        logical_model=name,
-                        target_id=candidate.profile.id,
-                        capability="rerank",
-                        target_attempt=target_attempt,
-                        retry_delay_ms=round(delay * 1000),
-                        error_type=type(exc).__name__,
-                    )
-                    await asyncio.sleep(delay)
-
-        logger.error(
-            "gateway.retrieval_failed",
-            logical_model=name,
-            capability="rerank",
             total_attempts=total_attempts,
             total_latency_ms=round((time.perf_counter() - request_started) * 1000),
             error_type="GatewayUpstreamUnavailable",

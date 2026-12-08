@@ -3,7 +3,6 @@
 from typing import Literal, cast
 
 from app.core.config import settings
-from app.models.capabilities import TargetProfile
 from app.models.gateway import ProviderTarget
 from app.models.streaming import StreamingModel
 
@@ -46,25 +45,6 @@ def create_model_for_target(target: ProviderTarget) -> StreamingModel:
         )
 
     raise ValueError(f"Unsupported provider: {target.provider}")
-
-
-def create_retrieval_client(profile: TargetProfile):
-    """按检索目标创建 embedding/rerank 客户端。
-
-    与 chat 分开创建：两者 URL 前缀与协议都不同，但共享同一份 talai 凭据。
-    """
-    if profile.provider != "talai":
-        raise ValueError(f"Retrieval is not supported for provider: {profile.provider}")
-
-    from app.adapters.talai_retrieval_adapter import TalAIRetrievalClient, default_rerank_url
-
-    return TalAIRetrievalClient(
-        api_key=settings.TALAI_API_KEY,
-        model=profile.model,
-        embedding_url=f"{settings.TALAI_BASE_URL.rstrip('/')}/embeddings",
-        rerank_url=settings.TALAI_RERANK_URL or default_rerank_url(),
-        dimension=profile.dimension,
-    )
 
 
 def create_default_model(model_name: str | None = None) -> StreamingModel:
